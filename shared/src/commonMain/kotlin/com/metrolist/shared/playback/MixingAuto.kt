@@ -30,6 +30,11 @@ private const val TIMED_SNAP_SECONDS = 2.0
 /** How far a bar's tempo can be from its song's before Auto avoids it. */
 private const val STEADY_TEMPO_SHARE = 0.04
 
+/** Do not lengthen a blend unless its measured energy makes room for the other song. */
+private const val LONG_BLEND_STRETCH = 0.04
+private const val LONG_BLEND_DENSITY = 0.8
+private const val LONG_BLEND_KEY_CONFIDENCE = 0.6
+
 /** What Auto knows about one side of a pair. */
 class MixSong(
     val durationSeconds: Double,
@@ -38,6 +43,7 @@ class MixSong(
     val envelopeStartSeconds: Double = 0.0,
     val tempo: MixTempo? = null,
     val keyName: String? = null,
+    val keyConfidence: Double = 1.0,
 ) {
     val bpm get() = tempo?.bpm
     val beats = tempo?.beats ?: doubleArrayOf()
@@ -45,7 +51,7 @@ class MixSong(
 
     fun edge(outgoing: Boolean): MixSong {
         val local = tempo?.edge(outgoing)
-        return if (local === tempo) this else MixSong(durationSeconds, envelope, envelopeStartSeconds, local, keyName)
+        return if (local === tempo) this else MixSong(durationSeconds, envelope, envelopeStartSeconds, local, keyName, keyConfidence)
     }
 }
 
@@ -57,13 +63,14 @@ fun SongAnalysisEntity?.toMixSong(fallbackDurationSeconds: Double): MixSong {
         envelope = waveform,
         tempo = this?.tempo,
         keyName = this?.keyName,
+        keyConfidence = this?.keyConfidence ?: 0.0,
     )
 }
 
 /**
- * The Auto blend of a pair, on the whole songs' clocks: a short one that ends about where the outgoing song stops playing
- * at full energy, with the incoming song entering on its first downbeat that isn't very quiet. Without usable beats and loudness for both songs, or tempos that can be
- * matched, it is a short timed crossfade that still skips silence. Playback and the editor both use it.
+ * The Auto blend of a pair on the whole songs' clocks. Choose measured downbeats that fit local tempo, energy and the
+ * two sides of the arrangement. Without a reliable match, use a short timed crossfade that skips silence. Playback and
+ * the editor both use it.
  */
 fun autoMixSpec(
     from: MixSong,
@@ -98,11 +105,18 @@ fun autoMixSpec(
             starts = outgoing.knownStarts(starts, beats) ?: return null
             entries = incoming.knownStarts(entries, beats * pulse.second / pulse.first) ?: return null
         }
-        val outgoingStart = outgoingStartSeconds(outgoing, outgoingBars, overlap, starts, matched)
-        val incomingStart = incomingStartSeconds(incoming, incomingBars, entries.endInclusive).coerceIn(entries)
+        val outgoingTarget = outgoingStartSeconds(outgoing, outgoingBars, overlap, starts, matched)
+        val incomingTarget = incomingStartSeconds(incoming, incomingBars, entries.endInclusive).coerceIn(entries)
+        val pair =
+            if (matched && pulse != null && outgoingBars != null && incomingBars != null) {
+                bestBeatPair(outgoing, incoming, outgoingBars, incomingBars, starts, entries, outgoingTarget, incomingTarget, bars, pulse)
+                    ?: return null
+            } else {
+                outgoingTarget to incomingTarget
+            }
         return MixingTransitionSpec(
-            outgoingStartMs = (outgoingStart * 1000).roundToLong(),
-            incomingStartMs = (incomingStart * 1000).roundToLong(),
+            outgoingStartMs = (pair.first * 1000).roundToLong(),
+            incomingStartMs = (pair.second * 1000).roundToLong(),
             bars = bars,
             beatMatch = matched,
             timedSeconds = timed.takeUnless { matched },
@@ -110,13 +124,109 @@ fun autoMixSpec(
     }
 
     if (pulse != null) {
-        val wanted = if (keysClash(outgoing.keyName, incoming.keyName)) 2 else 4
+        val knownKeys =
+            camelotKey(outgoing.keyName) != null && camelotKey(incoming.keyName) != null &&
+                min(outgoing.keyConfidence, incoming.keyConfidence) >= LONG_BLEND_KEY_CONFIDENCE
+        val wanted =
+            when {
+                keysClash(outgoing.keyName, incoming.keyName) -> 2
+                knownKeys && pulse == (1 to 1) -> 8
+                else -> 4
+            }
         val fits = availableBars(outgoing.bpm, min(outgoing.durationSeconds, incoming.durationSeconds))
         for (bars in fits.asReversed()) {
             if (bars <= wanted) spec(bars, matched = true)?.let { return it }
         }
     }
     return checkNotNull(spec(MIXING_BAR_COUNTS.first(), matched = false))
+}
+
+private data class BeatMixStart(
+    val seconds: Double,
+    val intervals: DoubleArray,
+    val energy: DoubleArray,
+    val boundary: Double,
+)
+
+/** Consider exact tracked downbeats from the allowed edges, with a complete matching grid and measured bar energy. */
+private fun MixSong.beatMixStarts(
+    bars: SongBars,
+    limits: ClosedFloatingPointRange<Double>,
+    beatCount: Int,
+    beatsPerCycle: Int,
+    blendBars: Int,
+    outgoing: Boolean,
+): List<BeatMixStart> =
+    downbeats.filter { it in limits }.mapNotNull { downbeat ->
+        val first = nearestIndex(beats, downbeat)
+        if (first < 0 || first + beatCount >= beats.size || abs(beats[first] - downbeat) > 0.05) return@mapNotNull null
+        val start = beats[first]
+        val end = beats[first + beatCount]
+        if (start !in limits || end > durationSeconds || start < 0.0 || end - start > MAX_MIX_SECONDS) return@mapNotNull null
+        val intervals =
+            DoubleArray(beatCount / beatsPerCycle) { cycle ->
+                val index = first + cycle * beatsPerCycle
+                beats[index + beatsPerCycle] - beats[index]
+            }
+        if (intervals.any { !it.isFinite() || it <= 0 }) return@mapNotNull null
+        val energy =
+            DoubleArray(blendBars) { bar ->
+                val index = first + bar * beatCount / blendBars
+                bars.relativeEnergyAt(beats[index])
+            }
+        if (energy.any { !it.isFinite() } || energy.first() < SILENCE_LEVEL || energy.last() < SILENCE_LEVEL) return@mapNotNull null
+        if (!outgoing && energy.first() < QUIET_SHARE) return@mapNotNull null
+        val boundary = if (outgoing) bars.changeAt(end) else bars.changeAt(start)
+        BeatMixStart(start, intervals, energy, boundary)
+    }
+
+/** Match the two actual grids. An apparent global BPM match alone is not a reliable local match. */
+private fun bestBeatPair(
+    outgoing: MixSong,
+    incoming: MixSong,
+    outgoingBars: SongBars,
+    incomingBars: SongBars,
+    starts: ClosedFloatingPointRange<Double>,
+    entries: ClosedFloatingPointRange<Double>,
+    outgoingTarget: Double,
+    incomingTarget: Double,
+    bars: Int,
+    pulse: Pair<Int, Int>,
+): Pair<Double, Double>? {
+    val outCount = bars * BEATS_PER_BAR
+    val inCount = outCount * pulse.second / pulse.first
+    val outStarts = outgoing.beatMixStarts(outgoingBars, starts, outCount, pulse.first, bars, outgoing = true)
+    val inStarts = incoming.beatMixStarts(incomingBars, entries, inCount, pulse.second, bars, outgoing = false)
+    var best: Pair<Double, Double>? = null
+    var bestPenalty = Double.POSITIVE_INFINITY
+    for (a in outStarts) {
+        for (b in inStarts) {
+            val stretch = a.intervals.indices.maxOf { abs(b.intervals[it] / a.intervals[it] - 1) }
+            if (stretch > MAX_BEATMATCH_STRETCH) continue
+            // Relative energy, not absolute LUFS: the stored envelope is normalized per song.
+            val density = a.energy.indices.sumOf { min(a.energy[it], b.energy[it]) } / bars
+            val incomingBuild = b.energy.last() - b.energy.first()
+            val outgoingRelease = a.energy.first() - a.energy.last()
+            if (bars > 4 &&
+                (
+                    stretch > LONG_BLEND_STRETCH || density > LONG_BLEND_DENSITY ||
+                        max(incomingBuild, outgoingRelease) < 0.2
+                )
+            ) {
+                continue
+            }
+            // Prefer a change in the arrangement while limiting unnecessary cuts and tempo distortion.
+            val distance = abs(a.seconds - outgoingTarget) + abs(b.seconds - incomingTarget)
+            val penalty =
+                distance / 12 + 5 * stretch + density - 0.5 * (a.boundary + b.boundary) -
+                    0.35 * (incomingBuild.coerceIn(-1.0, 1.0) + outgoingRelease.coerceIn(-1.0, 1.0))
+            if (penalty < bestPenalty) {
+                bestPenalty = penalty
+                best = a.seconds to b.seconds
+            }
+        }
+    }
+    return best
 }
 
 /** A short edge can fit fewer bars than the song. Keep the skip and cut limits even after a retry. */
@@ -203,7 +313,22 @@ private class SongBars(
     private val barSeconds: Double,
     private val full: BooleanArray,
     private val quiet: BooleanArray,
+    private val energy: DoubleArray,
 ) {
+    fun relativeEnergyAt(seconds: Double): Double {
+        val i = nearestIndex(starts, seconds)
+        if (i < 0 || abs(starts[i] - seconds) > barSeconds * 0.6) return Double.NaN
+        return energy[i]
+    }
+
+    fun changeAt(seconds: Double): Double {
+        val i = nearestIndex(starts, seconds)
+        if (i < 1 || i >= energy.size) return 0.0
+        val before = (max(0, i - 2) until i).map { energy[it] }.average()
+        val after = (i until min(energy.size, i + 2)).map { energy[it] }.average()
+        return abs(after - before).coerceAtMost(1.0)
+    }
+
     /** Where the last two full bars in a row end; a lone loud hit in a quiet outro doesn't count. */
     fun fullEnergyEndSeconds(): Double? {
         val last = full.indices.lastOrNull { full[it] && (it == 0 || full[it - 1]) } ?: return null
@@ -242,5 +367,6 @@ private fun MixSong.bars(): SongBars? {
         barSeconds,
         full = BooleanArray(starts.size) { loudness[it] >= typical * FULL_ENERGY_SHARE },
         quiet = BooleanArray(starts.size) { loudness[it] < typical * QUIET_SHARE },
+        energy = DoubleArray(starts.size) { (loudness[it] / typical).toDouble().coerceIn(0.0, 2.0) },
     )
 }
