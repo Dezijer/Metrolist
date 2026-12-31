@@ -139,6 +139,7 @@ import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.mixingPlaylistKey
 import com.metrolist.shared.playback.mixingQueueOrigin
 import com.metrolist.shared.playback.queuePlaylist
+import com.metrolist.shared.playback.smartMixQueue
 import com.metrolist.shared.playlist.PlaylistPartiallyUpdatedException
 import com.metrolist.shared.settings.HiddenLibraryItems
 import com.metrolist.shared.settings.MixedPlaylists
@@ -231,6 +232,7 @@ fun PlaylistScreen(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val downloadManager: SongDownloadManager = koinInject()
+    val mixDatabase: MusicDatabase = koinInject()
     val imageLoader: ImageLoader = koinInject()
     val requireDownloadNotifications = rememberDownloadPermissionGate()
     val currentSong by playerConnection?.currentSong?.collectAsState(initial = null)
@@ -606,6 +608,19 @@ fun PlaylistScreen(
                                 )
                             },
                     )
+            }
+        }
+    }
+
+    fun playSmartMix() {
+        val origin = mixedPlaylistId ?: return
+        val generation = playerConnection?.reserveExplicitPlaybackGeneration() ?: return
+        val title = playlistInfo?.title
+        viewModel.withAllSongs(allowPartialWhenOffline = true) { all ->
+            val queue = mixDatabase.dao().smartMixQueue(all).fromPlaylist(queuePlaylist)
+            val start = queue.indexOfFirst { !it.isUnavailable }
+            if (start >= 0 && generation == playerConnection.explicitPlaybackGeneration && MixedPlaylists.isMixed(origin)) {
+                playerConnection.playQueue(queue, start, title, finite = true, shuffleModeEnabled = false, mixingOrigin = origin)
             }
         }
     }
@@ -1170,7 +1185,7 @@ fun PlaylistScreen(
                             null
                         },
                     additionalActions =
-                        mixingMenuActions(playlist.id) +
+                        mixingMenuActions(playlist.id, onSmartPlay = ::playSmartMix) +
                             if (!canEditSingle) {
                                 listOf(
                                     PlayerMenuAction(

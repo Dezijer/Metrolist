@@ -130,6 +130,7 @@ import com.metrolist.shared.model.toSongItem
 import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.mixingQueueOrigin
+import com.metrolist.shared.playback.smartMixQueue
 import com.metrolist.shared.settings.BlockedContent
 import com.metrolist.shared.settings.HiddenLibraryItem
 import com.metrolist.shared.settings.HiddenLibraryItemType
@@ -486,6 +487,29 @@ fun AutoPlaylistScreen(
             finite = true,
             mixingOrigin = mixingQueueOrigin(mixingPlaylistId, queue, songs),
         )
+    }
+
+    fun playSmartMix() {
+        val origin = mixedPlaylistId ?: return
+        val generation = playerConnection?.reserveExplicitPlaybackGeneration() ?: return
+        val snapshot = songs
+        val requestGeneration = ++playbackRequestGeneration
+        scope.launch {
+            val queue = database.dao().smartMixQueue(snapshot).fromCurrentPlaylist()
+            val start = queue.indexOfFirst { !it.isUnavailable }
+            if (start >= 0 && generation == playerConnection.explicitPlaybackGeneration &&
+                requestGeneration == playbackRequestGeneration && MixedPlaylists.isMixed(origin)
+            ) {
+                playerConnection.playQueue(
+                    queue,
+                    start,
+                    autoPlaylistTitle(currentType),
+                    finite = true,
+                    shuffleModeEnabled = false,
+                    mixingOrigin = origin,
+                )
+            }
+        }
     }
 
     fun withPlaybackSongs(
@@ -1251,7 +1275,11 @@ fun AutoPlaylistScreen(
                 HiddenLibraryItems.hide(HiddenLibraryItem(HiddenLibraryItemType.AUTO, currentType, title))
             },
             onExport = { showExportDialog = true },
-            additionalActions = mixingPlaylistId?.let { mixingMenuActions(it) }.orEmpty(),
+            additionalActions =
+                mixingPlaylistId
+                    ?.let {
+                        mixingMenuActions(it, onSmartPlay = if (songs.isNotEmpty()) ::playSmartMix else null)
+                    }.orEmpty(),
             loadSongs = { if (currentType == "cached") orderedCachedSongs() else songs },
         )
     }

@@ -99,6 +99,7 @@ import com.metrolist.shared.model.presentCollectionWithPlayCounts
 import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.queuePlaylist
+import com.metrolist.shared.playback.smartMixQueue
 import com.metrolist.shared.settings.ArtistNameAliases
 import com.metrolist.shared.settings.HiddenLibraryItem
 import com.metrolist.shared.settings.HiddenLibraryItemType
@@ -491,6 +492,27 @@ private fun LocalPlaylistLayout(
         }
     }
 
+    val mixScope = rememberCoroutineScope()
+
+    fun playSmartMix() {
+        val origin = mixedPlaylistId ?: return
+        val generation = PlayerState.reserveExplicitPlaybackGeneration()
+        val snapshot = availableSongs
+        mixScope.launch {
+            val queue = database.dao().smartMixQueue(snapshot).fromPlaylist(queuePlaylist(id = null, title = title))
+            if (PlayerState.explicitPlaybackGeneration == generation && MixedPlaylists.isMixed(origin)) {
+                queue.firstOrNull { !it.isUnavailable }?.let {
+                    PlayerState.playTrack(
+                        it,
+                        queue,
+                        shuffleModeEnabled = false,
+                        mixingOrigin = origin,
+                    )
+                }
+            }
+        }
+    }
+
     var editingCover by remember(type) { mutableStateOf(false) }
     if (editingCover) CollectionCoverEditor(type, onDismiss = { editingCover = false })
     val navigator = LocalNavigator.current
@@ -574,7 +596,13 @@ private fun LocalPlaylistLayout(
                 }.takeIf { mixingPlaylistId != null && availableSongs.isNotEmpty() },
             onHideFromLibrary = { HiddenLibraryItems.hide(HiddenLibraryItem(HiddenLibraryItemType.AUTO, type, title)) },
             additionalActions =
-                mixingPlaylistId?.let { mixingMenuActions(it) }.orEmpty() +
+                mixingPlaylistId
+                    ?.let {
+                        mixingMenuActions(
+                            it,
+                            onSmartPlay = if (availableSongs.isNotEmpty()) ::playSmartMix else null,
+                        )
+                    }.orEmpty() +
                     listOf(
                         PlayerMenuAction(
                             icon = MetrolistIcons.Default.Edit,

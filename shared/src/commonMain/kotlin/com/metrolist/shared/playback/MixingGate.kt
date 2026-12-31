@@ -31,7 +31,7 @@ fun mixingQueueOrigin(
 
 /**
  * Whether [outgoing] to [incoming] is a Mixing transition: the queue started from a playlist that is still mixed,
- * nothing reordered it, and neither song was added from outside the playlist. Read live, so flipping the switch applies to the next preload.
+ * in its original order or an explicitly prepared smart order, and neither song was added from outside the playlist. Read live, so flipping the switch applies to the next preload.
  */
 fun isMixingTransition(
     origin: String?,

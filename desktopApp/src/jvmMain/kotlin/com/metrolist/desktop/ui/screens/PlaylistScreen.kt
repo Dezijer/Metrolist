@@ -68,6 +68,7 @@ import com.metrolist.shared.api.PlaylistSongAlreadyPresentException
 import com.metrolist.shared.api.YouTubeRepository
 import com.metrolist.shared.api.playlistSongs
 import com.metrolist.shared.api.playlistSuggestions
+import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.db.isHistoryPlaylistId
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.action_cannot_be_undone
@@ -111,6 +112,7 @@ import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.mixingQueueOrigin
 import com.metrolist.shared.playback.queuePlaylist
+import com.metrolist.shared.playback.smartMixQueue
 import com.metrolist.shared.playlist.PlaylistPartiallyUpdatedException
 import com.metrolist.shared.settings.BlockedContent
 import com.metrolist.shared.settings.HiddenLibraryItems
@@ -153,6 +155,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
+import org.koin.core.context.GlobalContext
 import java.io.File
 import java.util.IdentityHashMap
 
@@ -474,6 +477,7 @@ fun PlaylistScreen(
     }
     val navigator = LocalNavigator.current
     val playbackScope = rememberCoroutineScope()
+    val mixDatabase = remember { GlobalContext.get().get<MusicDatabase>() }
     val latestPlaylistPlayback = remember(route) { mutableStateOf<Any?>(null) }
 
     fun withCompletePlaylistPlayback(action: (List<SongItem>) -> Unit) {
@@ -517,6 +521,31 @@ fun PlaylistScreen(
         val origin = completeOrigin(tracks, searchActive = searchQuery.isNotBlank())
         val queue = tracks.fromPlaylist(queuePlaylist)
         queue.firstOrNull { !it.isUnavailable }?.let { PlayerState.playTrack(it, queue, mixingOrigin = origin) }
+    }
+
+    fun playSmartMix() {
+        val origin = mixedPlaylistId ?: return
+        withCompletePlaylistPlayback { tracks ->
+            val generation = PlayerState.explicitPlaybackGeneration
+            val request = latestPlaylistPlayback.value
+            val navigationChange = navigator.state.containers.change
+            playbackScope.launch {
+                val queue = mixDatabase.dao().smartMixQueue(tracks).fromPlaylist(queuePlaylist)
+                if (isActive && navigator.state.currentRoute == route && navigator.state.containers.change === navigationChange &&
+                    latestPlaylistPlayback.value === request && PlayerState.explicitPlaybackGeneration == generation &&
+                    MixedPlaylists.isMixed(origin)
+                ) {
+                    queue.firstOrNull { !it.isUnavailable }?.let {
+                        PlayerState.playTrack(
+                            it,
+                            queue,
+                            shuffleModeEnabled = false,
+                            mixingOrigin = origin,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     Box(
@@ -778,7 +807,7 @@ fun PlaylistScreen(
                 offset = playlistActionsMenu.offset,
                 onEdit = if (canEditMetadata) ::openDesktopEdit else null,
                 additionalActions =
-                    mixingMenuActions(playlist.id) +
+                    mixingMenuActions(playlist.id, onSmartPlay = ::playSmartMix) +
                         if (!canEditMetadata) {
                             listOf(
                                 PlayerMenuAction(
