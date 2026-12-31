@@ -33,7 +33,7 @@ private const val STEADY_TEMPO_SHARE = 0.04
 /** Do not lengthen a blend unless its measured energy makes room for the other song. */
 private const val LONG_BLEND_STRETCH = 0.04
 private const val LONG_BLEND_DENSITY = 0.8
-private const val LONG_BLEND_KEY_CONFIDENCE = 0.6
+private const val CONFIDENT_KEY = 0.6
 
 /** What Auto knows about one side of a pair. */
 class MixSong(
@@ -114,11 +114,17 @@ fun autoMixSpec(
             } else {
                 outgoingTarget to incomingTarget
             }
+        // Incompatible melodies get a brief beat-aligned exchange instead of two full-level melodies playing together.
+        val quickExchange =
+            matched && keysClash(outgoing.keyName, incoming.keyName) &&
+                min(outgoing.keyConfidence, incoming.keyConfidence) >= CONFIDENT_KEY
         return MixingTransitionSpec(
             outgoingStartMs = (pair.first * 1000).roundToLong(),
             incomingStartMs = (pair.second * 1000).roundToLong(),
             bars = bars,
             beatMatch = matched,
+            volumeStyle = MixingPresets.SLAM.volume.takeIf { quickExchange },
+            eqStyle = MixingPresets.FADE.eq.takeIf { quickExchange },
             timedSeconds = timed.takeUnless { matched },
         )
     }
@@ -126,7 +132,7 @@ fun autoMixSpec(
     if (pulse != null) {
         val knownKeys =
             camelotKey(outgoing.keyName) != null && camelotKey(incoming.keyName) != null &&
-                min(outgoing.keyConfidence, incoming.keyConfidence) >= LONG_BLEND_KEY_CONFIDENCE
+                min(outgoing.keyConfidence, incoming.keyConfidence) >= CONFIDENT_KEY
         val wanted =
             when {
                 keysClash(outgoing.keyName, incoming.keyName) -> 2
